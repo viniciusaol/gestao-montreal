@@ -334,6 +334,15 @@ let currentVoucherData = []; // Vouchers de intensivão: [{customer_name, descri
 let currentAllocationsData = [];
 let cachedFinancialData = null;
 let cachedMonthEndProjectionBalance = null; // final balance from daily projection → used as July opening in 3-month projection
+let loadedCommissionsMonthKey = null;
+let loadedOperationalMonthKey = null;
+let loadedFinancialMonthKey = null;
+
+function invalidateAllTabCaches() {
+  loadedCommissionsMonthKey = null;
+  loadedOperationalMonthKey = null;
+  loadedFinancialMonthKey = null;
+}
 
 // Caching variables for Monthly Report PDF generation
 let cachedMonthsLabels = [];
@@ -548,7 +557,7 @@ function categorizeFaturamentoItem(row) {
 }
 
 // ---- Load Dashboard ----
-async function loadDashboard() {
+async function loadDashboard(forceRefresh = false) {
   debugLog('loadDashboard() disparado.');
   if (!checkSession()) {
     debugLog('Sem sessão ativa. Abortando carregamento do dashboard.');
@@ -557,6 +566,7 @@ async function loadDashboard() {
   const professor = selectProf.value;
   const year = selectYear.value;
   const month = selectMonth.value;
+  const monthKey = `${year}-${month}`;
   const monthStart = `${year}-${month}-01`;
   const monthEnd = getEndOfMonth(monthStart);
   const monthName = getMonthNameBR(monthStart);
@@ -572,6 +582,19 @@ async function loadDashboard() {
   commColDisplays.forEach(el => el.innerText = `${currentCommissionRate}%`);
 
   try {
+    const profEncoded = encodeURIComponent(professor);
+    const payoutsParams = `select=*&professor=eq.${profEncoded}&reference_period=eq.${monthStart}&order=payout_date.desc`;
+
+    // Se as aulas e vendas globais deste mês já estão em memória e não foi solicitado forceRefresh,
+    // buscamos apenas os repasses (mt_pagamentos_professores) do professor selecionado (~0.05s)
+    if (!forceRefresh && loadedCommissionsMonthKey === monthKey && currentClassesData.length > 0) {
+      debugLog(`Cache de mês ativo (${monthKey}): buscando apenas repasses para ${professor}...`);
+      const payoutsData = await supabaseSelect('mt_pagamentos_professores', payoutsParams);
+      currentPayoutsData = Array.isArray(payoutsData) ? payoutsData : [];
+      calculateAndRenderDashboardData();
+      return;
+    }
+
     // 1. Calculate nextMonthStart first to use in classesParams
     const nextMonthStart = (() => {
       const d = new Date(monthStart + 'T00:00:00');
@@ -584,33 +607,29 @@ async function loadDashboard() {
     debugLog('Buscando aulas globais via REST API...');
 
     // 3. Fetch payouts (for the selected professor)
-    const profEncoded = encodeURIComponent(professor);
-    const payoutsParams = `select=*&professor=eq.${profEncoded}&reference_period=eq.${monthStart}&order=payout_date.desc`;
     debugLog('Buscando repasses via REST API...');
 
     // 4. Fetch global sales data for faturamento reconciliation
     const salesParams = `select=item_key,valor_faturamento,categoria,subcategoria,produto_padronizado,item_description,reference,pay_date&pay_date=gte.${monthStart}&pay_date=lt.${nextMonthStart}&order=item_key.asc`;
     debugLog('Buscando vendas globais para conciliação...');
 
-    const [classesRes, payoutsRes, salesRes, extraRevenuesRes] = await Promise.allSettled([
+    // 5. Fetch intensivão vouchers directly from mt_faturamento_vendas in parallel
+    const voucherParams = `select=external_id,doc_number,description,total,pay_date,customer_name,customer_code&description=ilike.*INTENSIV*&paid=eq.true&is_canceled=eq.false&pay_date=gte.${monthStart}&pay_date=lt.${nextMonthStart}`;
+
+    const [classesRes, payoutsRes, salesRes, extraRevenuesRes, vouchersRes] = await Promise.allSettled([
       supabaseSelect('vw_mt_comissoes_detalhadas', classesParams),
       supabaseSelect('mt_pagamentos_professores', payoutsParams),
       supabaseSelect('vw_mt_faturamento_itens_pago', salesParams),
-      supabaseSelect('mt_receitas_extras')
+      supabaseSelect('mt_receitas_extras'),
+      supabaseSelect('mt_faturamento_vendas', voucherParams)
     ]);
     const classesData = classesRes.status === 'fulfilled' && Array.isArray(classesRes.value) ? classesRes.value : [];
     const payoutsData = payoutsRes.status === 'fulfilled' && Array.isArray(payoutsRes.value) ? payoutsRes.value : [];
     const salesData = salesRes.status === 'fulfilled' && Array.isArray(salesRes.value) ? salesRes.value : [];
     const extraRevenuesData = extraRevenuesRes.status === 'fulfilled' && Array.isArray(extraRevenuesRes.value) ? extraRevenuesRes.value : [];
+    const rawVouchers = vouchersRes.status === 'fulfilled' && Array.isArray(vouchersRes.value) ? vouchersRes.value : [];
     globalExtraRevenuesData = extraRevenuesData;
 
-    // 5. Fetch intensivão vouchers directly from mt_faturamento_vendas
-    //    (a descrição completa com nome do professor fica na venda, não no item)
-    const voucherParams = `select=external_id,doc_number,description,total,pay_date,customer_name,customer_code&description=ilike.*INTENSIV*&paid=eq.true&is_canceled=eq.false&pay_date=gte.${monthStart}&pay_date=lt.${nextMonthStart}`;
-    let rawVouchers = [];
-    try {
-      rawVouchers = await supabaseSelect('mt_faturamento_vendas', voucherParams);
-    } catch(e) { debugError('Erro ao buscar vouchers intensivão', e); }
     // Filtra: apenas vouchers com professor identificado na descrição e valor positivo
     const voucherData = rawVouchers.filter(v => {
       const prof = parseVoucherProfessor(v.description || '');
@@ -628,6 +647,7 @@ async function loadDashboard() {
     currentSalesData = salesData; // Cache global sales
     currentVoucherData = voucherData; // Cache intensivão vouchers
     currentAllocationsData = []; // No client-level allocations needed anymore
+    loadedCommissionsMonthKey = monthKey;
 
     // Perform calculations and rendering locally
     calculateAndRenderDashboardData();
@@ -1231,6 +1251,7 @@ formPayout.addEventListener('submit', async (e) => {
     payoutNotes.value = '';
     payoutDate.value = new Date().toISOString().split('T')[0];
     payoutPeriod.value = 'ate_dia_20';
+    loadedFinancialMonthKey = null;
     await loadDashboard();
   } catch (err) {
     debugError('Erro ao registrar repasse', err);
@@ -1243,6 +1264,7 @@ window.deletePayout = async function(payoutId) {
   if (!confirm('Deseja realmente excluir este registro de pagamento?')) return;
   try {
     await supabaseDelete('mt_pagamentos_professores', 'payout_id', payoutId);
+    loadedFinancialMonthKey = null;
     await loadDashboard();
   } catch (err) {
     debugError('Erro ao excluir repasse', err);
@@ -1340,6 +1362,7 @@ if (formLogin) {
 if (btnLogout) {
   btnLogout.addEventListener('click', () => {
     localStorage.removeItem('mt_session');
+    invalidateAllTabCaches();
     checkSession();
     
     // Clear data
@@ -1392,14 +1415,20 @@ function destroyChart(name) {
 }
 
 // ---- Operational Reports Data Loading & Rendering ----
-async function loadOperationalReports() {
+async function loadOperationalReports(forceRefresh = false) {
   debugLog('loadOperationalReports() disparado.');
   if (!checkSession()) return;
 
   const year = selectYear.value;
   const month = selectMonth.value;
+  const monthKey = `${year}-${month}`;
   const monthStart = `${year}-${month}-01`;
   const monthEnd = getEndOfMonth(monthStart);
+
+  if (!forceRefresh && loadedOperationalMonthKey === monthKey) {
+    debugLog(`Cache de Relatórios Operacionais ativo (${monthKey}): exibição imediata.`);
+    return;
+  }
 
   try {
     const nextMonthStart = (() => {
@@ -1408,10 +1437,28 @@ async function loadOperationalReports() {
       return d.toISOString().split('T')[0].substring(0, 8) + '01';
     })();
 
-    // 1. Fetch data from Supabase views concurrently using Promise.allSettled
+    const monthsBR = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
+    const currentYearInt = parseInt(year, 10);
+    const currentMonthInt = parseInt(month, 10);
+
+    // Build list of past 5 months + current month upfront so all 14 queries fire in parallel
+    const historicMonths = [];
+    for (let i = 5; i >= 0; i--) {
+      let m = currentMonthInt - i;
+      let y = currentYearInt;
+      if (m <= 0) { m += 12; y -= 1; }
+      const mStr = String(m).padStart(2, '0');
+      historicMonths.push({ label: `${monthsBR[m - 1]}/${y}`, monthStart: `${y}-${mStr}-01` });
+    }
+    const firstMonth = historicMonths[0].monthStart;
+    const lastMonth = historicMonths[historicMonths.length - 1].monthStart;
+
+    // 1. Fetch all 14 views/tables concurrently in a single Promise.allSettled wave
     const payParams = `select=*&mes=eq.${monthStart}`;
     const subParams = `select=*&mes=eq.${monthStart}`;
     const itemsParams = `select=item_key,categoria,subcategoria,produto_padronizado,customer_code,valor_liquido,valor_faturamento,valor_bruto,valor_desconto,item_description,reference,pay_date&pay_date=gte.${monthStart}&pay_date=lt.${nextMonthStart}&order=item_key.asc`;
+    const mpParams = `select=payment_type_id,payment_method_id,transaction_amount&date_approved=gte.${monthStart}&date_approved=lt.${nextMonthStart}&status=eq.approved`;
+    const activeStudentsParams = `select=customer_code,entry_date&mes=eq.${monthStart}`;
 
     const [
       payDataResult,
@@ -1421,7 +1468,13 @@ async function loadOperationalReports() {
       freqDataResult,
       paidVendasResult,
       itemsDataResult,
-      extraRevenuesResult
+      extraRevenuesResult,
+      mpDataResult,
+      activeStudentsResult,
+      histSubDataRes,
+      histPaidVendasDataRes,
+      histEffDataRes,
+      histCourtDataRes
     ] = await Promise.allSettled([
       supabaseSelect('vw_mt_resumo_por_forma_pagamento_pago_mes', payParams),
       supabaseSelect('vw_mt_ticket_medio_subcategoria_pago_mes', subParams),
@@ -1430,7 +1483,13 @@ async function loadOperationalReports() {
       supabaseSelect('vw_mt_frequencia_clientes_mes', `select=*&mes=eq.${monthStart}`),
       supabaseSelect('mt_faturamento_vendas', `select=customer_code&paid=eq.true&pay_date=gte.${monthStart}&pay_date=lt.${nextMonthStart}&is_canceled=eq.false&tipo=neq.refund`),
       supabaseSelect('vw_mt_faturamento_itens_pago', itemsParams),
-      supabaseSelect('mt_receitas_extras')
+      supabaseSelect('mt_receitas_extras'),
+      supabaseSelect('mp_pagamentos', mpParams),
+      supabaseSelect('vw_mt_alunos_ativos_por_mes', activeStudentsParams),
+      supabaseSelect('vw_mt_ticket_medio_subcategoria_pago_mes', `select=mes,valor_liquido_total&mes=gte.${firstMonth}&mes=lte.${lastMonth}`),
+      supabaseSelect('mt_faturamento_vendas', `select=customer_code,pay_date&paid=eq.true&is_canceled=eq.false&pay_date=gte.${firstMonth}&pay_date=lt.${nextMonthStart}&tipo=neq.refund`),
+      supabaseSelect('vw_mt_faturamento_por_hora_ocupada', `select=*&mes=gte.${firstMonth}&mes=lte.${lastMonth}`),
+      supabaseSelect('vw_mt_ocupacao_quadras_mes', `select=mes,resource_name,tipo_operacional,horas_ocupadas&mes=gte.${firstMonth}&mes=lte.${lastMonth}`)
     ]);
 
     const payData = payDataResult.status === 'fulfilled' ? payDataResult.value : [];
@@ -1441,6 +1500,12 @@ async function loadOperationalReports() {
     const paidVendasData = paidVendasResult.status === 'fulfilled' ? paidVendasResult.value : [];
     const itemsData = itemsDataResult.status === 'fulfilled' ? itemsDataResult.value : [];
     const extraRevenuesData = extraRevenuesResult.status === 'fulfilled' ? extraRevenuesResult.value : [];
+    const mpData = mpDataResult.status === 'fulfilled' && Array.isArray(mpDataResult.value) ? mpDataResult.value : [];
+    const activeStudentsData = activeStudentsResult.status === 'fulfilled' && Array.isArray(activeStudentsResult.value) ? activeStudentsResult.value : [];
+    const histSubData = histSubDataRes.status === 'fulfilled' && Array.isArray(histSubDataRes.value) ? histSubDataRes.value : [];
+    const histPaidVendasData = histPaidVendasDataRes.status === 'fulfilled' && Array.isArray(histPaidVendasDataRes.value) ? histPaidVendasDataRes.value : [];
+    const histEffData = histEffDataRes.status === 'fulfilled' && Array.isArray(histEffDataRes.value) ? histEffDataRes.value : [];
+    const histCourtData = histCourtDataRes.status === 'fulfilled' && Array.isArray(histCourtDataRes.value) ? histCourtDataRes.value : [];
     globalExtraRevenuesData = Array.isArray(extraRevenuesData) ? extraRevenuesData : [];
 
     if (payDataResult.status === 'rejected') debugError('Erro ao carregar vw_mt_resumo_por_forma_pagamento_pago_mes', payDataResult.reason);
@@ -1450,15 +1515,9 @@ async function loadOperationalReports() {
     if (freqDataResult.status === 'rejected') debugError('Erro ao carregar vw_mt_frequencia_clientes_mes', freqDataResult.reason);
     if (paidVendasResult.status === 'rejected') debugError('Erro ao carregar mt_faturamento_vendas', paidVendasResult.reason);
     if (itemsDataResult.status === 'rejected') debugError('Erro ao carregar vw_mt_faturamento_itens_pago', itemsDataResult.reason);
-
-    // Fetch Mercado Pago payments
-    const mpParams = `select=payment_type_id,payment_method_id,transaction_amount&date_approved=gte.${monthStart}&date_approved=lt.${nextMonthStart}&status=eq.approved`;
-    let mpData = [];
-    try {
-      mpData = await supabaseSelect('mp_pagamentos', mpParams);
-    } catch (err) {
-      debugError('Erro ao buscar dados do Mercado Pago', err);
-    }
+    if (mpDataResult.status === 'rejected') debugError('Erro ao buscar dados do Mercado Pago', mpDataResult.reason);
+    if (activeStudentsResult.status === 'rejected') debugError('Erro ao buscar vw_mt_alunos_ativos_por_mes', activeStudentsResult.reason);
+    if (histCourtDataRes.status === 'rejected') debugError('Erro ao carregar histórico de ocupação das quadras', histCourtDataRes.reason);
 
     // Process and break down "Pagamento online" in payData
     const onlineItemIndex = payData.findIndex(d => d.pay_method === 'Pagamento online');
@@ -1620,16 +1679,7 @@ async function loadOperationalReports() {
     const opClientesLabel = opClientes ? opClientes.closest('.metric-info')?.querySelector('h3') : null;
     if (opClientesLabel) opClientesLabel.innerText = 'Clientes Faturados';
 
-    // Fetch unique active students for the selected month (monthStart)
-    // Counts students with valid, non-canceled class/tuition enrollment for the selected month specifically
-    const activeStudentsParams = `select=customer_code,entry_date&mes=eq.${monthStart}`;
-    let activeStudentsData = [];
-    try {
-      activeStudentsData = await supabaseSelect('vw_mt_alunos_ativos_por_mes', activeStudentsParams);
-    } catch (e) {
-      debugError('Erro ao buscar vw_mt_alunos_ativos_por_mes', e);
-    }
-
+    // Unique active students for the selected month (monthStart) already fetched in parallel above
     const activeStudentsSet = new Set();
     activeStudentsData.forEach(row => {
       if (row.customer_code) {
@@ -1752,37 +1802,10 @@ async function loadOperationalReports() {
       }
     }
 
-    // 4. Build Historical Charts — query REAL data for the past 6 months from Supabase
+    // 4. Build Historical Charts — using 6-month data fetched in parallel above
     const monthsLabels = [];
     const historicalRevenue = [];
     const historicalStudents = [];
-
-    const monthsBR = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
-    const currentYearInt = parseInt(year, 10);
-    const currentMonthInt = parseInt(month, 10);
-
-    // Build list of past 5 months + current month
-    const historicMonths = [];
-    for (let i = 5; i >= 0; i--) {
-      let m = currentMonthInt - i;
-      let y = currentYearInt;
-      if (m <= 0) { m += 12; y -= 1; }
-      const mStr = String(m).padStart(2, '0');
-      historicMonths.push({ label: `${monthsBR[m - 1]}/${y}`, monthStart: `${y}-${mStr}-01` });
-    }
-
-    // Fetch revenue subcategory + paying clients for the 6-month window in one pass
-    const firstMonth = historicMonths[0].monthStart;
-    const lastMonth = historicMonths[historicMonths.length - 1].monthStart;
-
-    const [histSubDataRes, histPaidVendasDataRes, histEffDataRes] = await Promise.allSettled([
-      supabaseSelect('vw_mt_ticket_medio_subcategoria_pago_mes', `select=mes,valor_liquido_total&mes=gte.${firstMonth}&mes=lte.${lastMonth}`),
-      supabaseSelect('mt_faturamento_vendas', `select=customer_code,pay_date&paid=eq.true&is_canceled=eq.false&pay_date=gte.${firstMonth}&pay_date=lt.${nextMonthStart}&tipo=neq.refund`),
-      supabaseSelect('vw_mt_faturamento_por_hora_ocupada', `select=*&mes=gte.${firstMonth}&mes=lte.${lastMonth}`)
-    ]);
-    const histSubData = histSubDataRes.status === 'fulfilled' && Array.isArray(histSubDataRes.value) ? histSubDataRes.value : [];
-    const histPaidVendasData = histPaidVendasDataRes.status === 'fulfilled' && Array.isArray(histPaidVendasDataRes.value) ? histPaidVendasDataRes.value : [];
-    const histEffData = histEffDataRes.status === 'fulfilled' && Array.isArray(histEffDataRes.value) ? histEffDataRes.value : [];
 
     // Aggregate revenue by month
     const revenueByMonth = {};
@@ -1808,18 +1831,7 @@ async function loadOperationalReports() {
       historicalStudents.push(payingClientsByMonth[key] ? payingClientsByMonth[key].size : 0);
     });
 
-    // 5. Occupancy History: fetch productive court hours for the same 6-month window
-    let histCourtData = [];
-    try {
-      histCourtData = await supabaseSelect(
-        'vw_mt_ocupacao_quadras_mes',
-        `select=mes,resource_name,tipo_operacional,horas_ocupadas&mes=gte.${firstMonth}&mes=lte.${lastMonth}`
-      ) || [];
-    } catch (e) {
-      debugError('Erro ao carregar histórico de ocupação das quadras', e);
-    }
-
-    // Aggregate productive hours per month (exclude maintenance/blocking)
+    // 5. Occupancy History: productive court hours for the same 6-month window (already fetched in parallel)
     const productiveHoursByMonth = {};
     const courtNamesSet = new Set();
     histCourtData.forEach(row => {
@@ -1877,6 +1889,7 @@ async function loadOperationalReports() {
     renderChartMixHistory(historicMonths, histEffData);
     renderChartRevenuePerHourHistory(historicMonths, histEffData);
     renderOperationalSimulator(`${year}-${month}`, effData);
+    loadedOperationalMonthKey = monthKey;
 
   } catch (err) {
     debugError('Erro ao carregar relatórios operacionais', err);
@@ -2982,14 +2995,20 @@ function calculateAndRenderRoi() {
 }
 
 // ---- Financial Reports Data Loading & Rendering ----
-async function loadFinancialReports() {
+async function loadFinancialReports(forceRefresh = false) {
   debugLog('loadFinancialReports() disparado.');
   if (!checkSession()) return;
 
   const year = selectYear.value;
   const month = selectMonth.value;
+  const currentMonthKey = `${year}-${month}`;
   const monthStart = `${year}-${month}-01`;
   const monthEnd = getEndOfMonth(monthStart);
+
+  if (!forceRefresh && loadedFinancialMonthKey === currentMonthKey && cachedFinancialData) {
+    debugLog(`Cache de Relatórios Financeiros ativo (${currentMonthKey}): exibição imediata.`);
+    return;
+  }
 
   // Set up 6 months window
   const monthsBR = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
@@ -3006,7 +3025,6 @@ async function loadFinancialReports() {
   }
 
   const firstMonth = historicMonths[0].monthStart;
-  const currentMonthKey = `${year}-${month}`;
 
   // Reset cache on load to ensure fresh computation of DRE and DFC with extra revenues
   cachedFinancialData = null;
@@ -3878,6 +3896,7 @@ async function loadFinancialReports() {
     // Then the 3-month projection reads that value as the July opening balance
     calculateAndRenderCurrentMonthProjection();
     calculateAndRenderProjection();
+    loadedFinancialMonthKey = currentMonthKey;
 
   } catch (err) {
     debugError('Erro ao carregar relatórios financeiros', err);
@@ -4628,14 +4647,14 @@ function startSyncPolling() {
           }, 300);
           
           // Reload the entire dashboard data
-          await loadDashboard();
-          // Also clear financials cache to force reload DRE/DFC if user is on those tabs
+          invalidateAllTabCaches();
           cachedFinancialData = null;
+          await loadDashboard(true);
           const activeMainTab = document.querySelector('.main-tab-btn.active');
           if (activeMainTab && activeMainTab.id === 'main-tab-financial') {
-            await loadFinancialReports();
+            await loadFinancialReports(true);
           } else if (activeMainTab && activeMainTab.id === 'main-tab-operational') {
-            await loadOperationalReports();
+            await loadOperationalReports(true);
           }
         }, 2500);
         
@@ -7084,8 +7103,15 @@ async function loadMonthlyReport() {
     debugLog('Buscando aulas para o relatório consolidado...');
 
     // 1. Load operational, financial, and commissions data for the current month in parallel
+    // Se currentClassesData já estiver carregado para o mesmo mês (loadedCommissionsMonthKey === `${year}-${month}`),
+    // reutilizamos em memória sem bater novamente em vw_mt_comissoes_detalhadas!
+    const monthKey = `${year}-${month}`;
+    const classesPromise = (loadedCommissionsMonthKey === monthKey && currentClassesData.length > 0)
+      ? Promise.resolve(currentClassesData)
+      : supabaseSelect('vw_mt_comissoes_detalhadas', classesParams);
+
     const [classesRes] = await Promise.allSettled([
-      supabaseSelect('vw_mt_comissoes_detalhadas', classesParams),
+      classesPromise,
       loadOperationalReports(),
       loadFinancialReports()
     ]);
@@ -7432,8 +7458,9 @@ function initReceivablesUpload() {
         await supabaseDeleteByMonth('mt_agenda_recebiveis_importada', targetMonth);
         showUploadStatus(`Sucesso! Importações de recebíveis limpas para ${targetMonth} (${reportName}).`, 'success');
         
+        loadedFinancialMonthKey = null;
         if (typeof loadFinancialReports === 'function') {
-          await loadFinancialReports();
+          await loadFinancialReports(true);
         }
       } catch (err) {
         showUploadStatus(`Erro ao limpar: ${err.message}`, 'error');
@@ -7545,8 +7572,9 @@ function initReceivablesUpload() {
 
         showUploadStatus(`Sucesso! ${dates.length} datas importadas/atualizadas para [${uniqueMonths.join(', ')}].`, 'success');
         
+        loadedFinancialMonthKey = null;
         if (typeof loadFinancialReports === 'function') {
-          await loadFinancialReports();
+          await loadFinancialReports(true);
         }
 
       } catch (err) {
@@ -7772,8 +7800,9 @@ window.saveProvisoesRow = async function(monthKey) {
     }
 
     // Recarrega DRE instantaneamente
+    loadedFinancialMonthKey = null;
     if (typeof loadFinancialReports === 'function') {
-      loadFinancialReports();
+      loadFinancialReports(true);
     }
   } catch (err) {
     debugError(`Erro ao salvar provisão ${monthKey}`, err);
@@ -7816,7 +7845,8 @@ window.toggleFecharMesAtual = async function() {
       });
       alert(`Mês ${monthKey} reaberto com sucesso!`);
       cachedFinancialData = null;
-      loadFinancialReports();
+      loadedFinancialMonthKey = null;
+      loadFinancialReports(true);
     } catch (err) {
       alert('Erro ao reabrir mês: ' + err.message);
     }
@@ -7852,7 +7882,8 @@ window.toggleFecharMesAtual = async function() {
       await supabaseUpsert('mt_dre_mensal_fechado', row);
       alert(`Mês ${monthKey} fechado e congelado com sucesso!`);
       cachedFinancialData = null;
-      loadFinancialReports();
+      loadedFinancialMonthKey = null;
+      loadFinancialReports(true);
     } catch (err) {
       alert('Erro ao fechar mês: ' + err.message);
     }
