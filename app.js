@@ -3397,9 +3397,10 @@ async function loadFinancialReports(forceRefresh = false) {
         const recLiq = parseFloat(closed.receita_liquida) || 0.0;
         const cogs = parseFloat(closed.cogs) || 0.0;
         const comissao = parseFloat(closed.comissao_professores) || 0.0;
+        const comissaoEventos = parseFloat(closed.comissao_eventos) || 0.0;
         const energia = parseFloat(closed.energia) || 0.0;
         const taxas = parseFloat(closed.taxas_processamento) || 0.0;
-        const lucroBruto = parseFloat(closed.lucro_bruto) || (recLiq - cogs - comissao - energia - taxas);
+        const lucroBruto = parseFloat(closed.lucro_bruto) || (recLiq - cogs - comissao - comissaoEventos - energia - taxas);
 
         dreData[key] = {
           isClosed: true,
@@ -3408,6 +3409,7 @@ async function loadFinancialReports(forceRefresh = false) {
           receitaLiquida: recLiq,
           cogs: cogs,
           comissao: comissao,
+          comissaoEventos: comissaoEventos,
           energia: energia,
           taxasProcessamento: taxas,
           lucroBruto: round2(lucroBruto),
@@ -3427,6 +3429,7 @@ async function loadFinancialReports(forceRefresh = false) {
           receitaLiquida: 0.0,
           cogs: 0.0,
           comissao: 0.0,
+          comissaoEventos: 0.0,
           energia: 0.0,
           taxasProcessamento: 0.0,
           lucroBruto: 0.0,
@@ -3535,10 +3538,17 @@ async function loadFinancialReports(forceRefresh = false) {
 
       const amount = parseFloat(tx.amount) || 0.0;
       const category = tx.category_name || 'Outras Despesas';
+      const catLower = category.toLowerCase();
+
+      // 'Comissão Eventos' goes to its own variable expense line in DRE (separate from 'Comissão Professores')
+      if (catLower.includes('comissão eventos') || catLower.includes('comissao eventos')) {
+        dreData[monthKey].comissaoEventos = (dreData[monthKey].comissaoEventos || 0.0) + amount;
+        return;
+      }
 
       // Exclude teacher commissions from operational expenses to prevent duplication,
       // as commissions are already calculated from allCommData below Net Revenue
-      if (category.toLowerCase().includes('comissão') || category.toLowerCase().includes('comissao')) {
+      if (catLower.includes('comissão') || catLower.includes('comissao')) {
         return;
       }
 
@@ -3616,6 +3626,7 @@ async function loadFinancialReports(forceRefresh = false) {
       d.receitaBruta = round2(d.receitaBruta);
       d.cogs = round2(d.cogs || 0.0);
       d.comissao = round2(d.comissao);
+      d.comissaoEventos = round2(d.comissaoEventos || 0.0);
       d.energia = round2(d.energia);
       d.taxasProcessamento = round2(d.taxasProcessamento);
       d.despesasOperacionais = round2(d.despesasOperacionais);
@@ -3626,6 +3637,7 @@ async function loadFinancialReports(forceRefresh = false) {
         d.receitaLiquida = 0.0;
         d.cogs = 0.0;
         d.comissao = 0.0;
+        d.comissaoEventos = 0.0;
         d.energia = 0.0;
         d.taxasProcessamento = 0.0;
         d.lucroBruto = 0.0;
@@ -3714,7 +3726,7 @@ async function loadFinancialReports(forceRefresh = false) {
       d.impostos = round2(totalSimples * 0.96);
 
       d.receitaLiquida = round2(d.receitaBruta - d.impostos);
-      d.lucroBruto = round2(d.receitaLiquida - d.cogs - d.comissao - d.energia - d.taxasProcessamento);
+      d.lucroBruto = round2(d.receitaLiquida - d.cogs - d.comissao - d.comissaoEventos - d.energia - d.taxasProcessamento);
       d.ebitda = round2(d.lucroBruto - d.despesasOperacionais);
       
       // Depreciation (Fixed 7666.67 per active month)
@@ -3804,6 +3816,7 @@ async function loadFinancialReports(forceRefresh = false) {
     dreBodyHtml += renderDreRowHtml('Receita Líquida', ['dre-result-row'], (d) => d.receitaLiquida);
     dreBodyHtml += renderDreRowHtml('Custo dos Produtos Vendidos (Lanchonete)', [], (d) => -d.cogs, true);
     dreBodyHtml += renderDreRowHtml('Comissão Professores', [], (d) => -d.comissao, true);
+    dreBodyHtml += renderDreRowHtml('Comissão Eventos', [], (d) => -(d.comissaoEventos || 0), true);
     dreBodyHtml += renderDreRowHtml('Energia (Elétrica)', [], (d) => -d.energia, true);
     dreBodyHtml += renderDreRowHtml('Taxas de processamento', [], (d) => -d.taxasProcessamento, true);
     dreBodyHtml += renderDreRowHtml('Lucro Bruto', ['dre-result-row'], (d) => d.lucroBruto);
@@ -7865,6 +7878,7 @@ window.toggleFecharMesAtual = async function() {
         receita_liquida: currentDre.receitaLiquida,
         cogs: currentDre.cogs,
         comissao_professores: currentDre.comissao,
+        comissao_eventos: currentDre.comissaoEventos || 0,
         energia: currentDre.energia,
         taxas_processamento: currentDre.taxasProcessamento,
         despesas_operacionais: currentDre.despesasOperacionais,
