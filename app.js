@@ -92,10 +92,16 @@ function checkSession() {
 }
 
 // ---- Investment Balance Calculator ----
+// Checkpoints de saldo real investido (incorporando rendimentos acumulados não capturados pelo extrato CC)
+const INVESTMENT_CHECKPOINTS = [
+  { date: '2026-12-01', balance: 139183.59 },
+  { date: '2026-07-01', balance: 111.79 }
+];
+
 function calculateInvestmentBalance(allInterData, upToDateStr = null) {
-  const INITIAL_INVESTMENT_BALANCE = 111.79;
-  const CUTOFF_DATE = '2026-07-01';
-  let balance = INITIAL_INVESTMENT_BALANCE;
+  const checkpoint = INVESTMENT_CHECKPOINTS.find(cp => !upToDateStr || upToDateStr >= cp.date) || INVESTMENT_CHECKPOINTS[INVESTMENT_CHECKPOINTS.length - 1];
+  const CUTOFF_DATE = checkpoint.date;
+  let balance = checkpoint.balance;
   
   if (!allInterData) return balance;
   
@@ -3044,7 +3050,9 @@ async function loadFinancialReports(forceRefresh = false) {
     })();
 
     const procfyParams = `or=(and(due_date.gte.${firstMonth},due_date.lte.${projectionEnd}),and(paid.eq.false,due_date.lt.${firstMonth}))`;
-    const interParams = `data_movimento=gte.${firstMonth}&data_movimento=lte.${monthEnd}`;
+    const activeInvCheckpoint = INVESTMENT_CHECKPOINTS.find(cp => monthEnd >= cp.date) || INVESTMENT_CHECKPOINTS[INVESTMENT_CHECKPOINTS.length - 1];
+    const interStartDate = firstMonth < activeInvCheckpoint.date ? firstMonth : activeInvCheckpoint.date;
+    const interParams = `data_movimento=gte.${interStartDate}&data_movimento=lte.${monthEnd}`;
     const salesParams = `select=item_key,valor_faturamento,categoria,subcategoria,produto_padronizado,pay_date,reference,item_description,quantity,customer_code&pay_date=gte.${firstMonth}&pay_date=lt.${nextMonthStart}&order=item_key.asc`;
     const commParams = `select=booking_id,booking_value,booking_commission_base,is_socio_benefit,booking_date,is_paid,participant_name,start_time,booking_type,description,professor,customer_code,pay_date,resource_name&is_paid=eq.true&or=(and(booking_date.gte.${firstMonth},booking_date.lte.${monthEnd}),and(pay_date.gte.${firstMonth},pay_date.lt.${nextMonthStart}))&order=pay_date.desc.nullslast,booking_date.desc`;
     const payParams = `payment_date=gte.${firstMonth}&payment_date=lt.${nextMonthStart}`;
@@ -3222,6 +3230,18 @@ async function loadFinancialReports(forceRefresh = false) {
     });
 
     // Solve starting and ending balances for DFC
+    const KNOWN_DFC_OPENING_BALANCES = {
+      '2026-07': 159102.49, // 2026-06 final (158.990,70) + saldo inicial investido (111,79)
+      '2026-08': 94467.11,
+      '2026-09': 52427.46,
+      '2026-10': 67362.26,
+      '2026-11': 99527.72,
+      '2026-12': 159855.54  // 2026-11 final (156.239,61) + rendimentos acumulados até 01/12 (3.615,93)
+    };
+    const DFC_OPENING_ADJUSTMENTS = {
+      '2026-12': 3615.93 // Ajuste de rendimentos acumulados nos investimentos (R$ 139.183,59 real vs R$ 135.567,66 calculado)
+    };
+
     const monthKeys = historicMonths.map(m => m.key);
     const n = monthKeys.length;
 
@@ -3236,6 +3256,22 @@ async function loadFinancialReports(forceRefresh = false) {
       } else if (mKey === '2026-06') {
         monthlyData[mKey].initial = 7280.98;
         monthlyData[mKey].final = 7280.98 + monthlyData[mKey].net;
+      } else if (i === 0) {
+        if (KNOWN_DFC_OPENING_BALANCES[mKey] !== undefined) {
+          monthlyData[mKey].initial = KNOWN_DFC_OPENING_BALANCES[mKey];
+        } else {
+          // Fallback para janelas futuras além dos checkpoints fixos
+          let realNow = null;
+          if (allProcfyData && allProcfyData.length > 0) {
+            const sortedBySync = [...allProcfyData].sort((a, b) => (b.synced_at || '').localeCompare(a.synced_at || ''));
+            if (sortedBySync[0] && sortedBySync[0].bank_account_balance_cents !== undefined) {
+              realNow = (sortedBySync[0].bank_account_balance_cents / 100) + calculateInvestmentBalance(allInterData, monthEnd);
+            }
+          }
+          const totalWindowNet = monthKeys.reduce((acc, k) => acc + (monthlyData[k] ? monthlyData[k].net : 0.0), 0.0);
+          monthlyData[mKey].initial = realNow !== null ? (realNow - totalWindowNet) : 0.0;
+        }
+        monthlyData[mKey].final = monthlyData[mKey].initial + monthlyData[mKey].net;
       } else if (mKey === INVESTMENT_CUTOFF_MONTH) {
         // July starts with June's final balance + initial investment balance
         const prevKey = monthKeys[i - 1];
@@ -3243,7 +3279,8 @@ async function loadFinancialReports(forceRefresh = false) {
         monthlyData[mKey].final = monthlyData[mKey].initial + monthlyData[mKey].net;
       } else {
         const prevKey = monthKeys[i - 1];
-        monthlyData[mKey].initial = monthlyData[prevKey].final;
+        const openingAdj = DFC_OPENING_ADJUSTMENTS[mKey] || 0.0;
+        monthlyData[mKey].initial = monthlyData[prevKey].final + openingAdj;
         monthlyData[mKey].final = monthlyData[mKey].initial + monthlyData[mKey].net;
       }
     }
