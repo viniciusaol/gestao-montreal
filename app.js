@@ -427,6 +427,7 @@ async function populateProfessors() {
       <option value="Leandro Bonete">Leandro Bonete</option>
       <option value="Tatiana Araújo">Tatiana Araújo</option>
       <option value="Elinton Sanches">Elinton Sanches</option>
+      <option value="Pedro Chemin">Pedro Chemin</option>
       <option value="Leciane Silva">Leciane Silva</option>
       <option value="Sem professor">Sem Professor</option>
     `;
